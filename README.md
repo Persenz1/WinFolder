@@ -179,3 +179,7 @@ Win_Folder/
 python winfolder/popup.py "C:\Users\<你>\Desktop\某个分组"
 pythonw run.pyw                 # 完整应用（无控制台）
 ```
+
+## 许可证
+
+WinFolder 采用 [MITNC-1.1](LICENSE)。第三方依赖保留各自的许可证。
