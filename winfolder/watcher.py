@@ -17,8 +17,8 @@ Android 风格的面板；点桌面空白处/非分组图标时发出
   程序的最小化按钮后窗口消失、抬起落在桌面分组图标上的情况不会误触发。
 * 在鼠标抬起、判定为"单击"后再做一次 UI Automation
   ``ControlFromPoint(x, y)``（实测 ~2-3ms），避免每次轮询都走 COM。
-* 只有 UIA 顶层控件是桌面（``Program Manager`` / ``Progman``）时才可能发信号，
-  Explorer 窗口里的同名文件夹、其他应用窗口一律忽略。
+* 只有 UIA 顶层控件是桌面（``Program Manager`` / ``Progman`` / ``WorkerW``）
+  时才可能发信号，Explorer 窗口里的同名文件夹、其他应用窗口一律忽略。
 * exclude rect provider 用于屏蔽面板自身区域；双击/连点在 350ms 内同位置去抖。
 * uiautomation 导入失败或任何 UIA 调用异常都只记 warning，绝不向 Qt 事件循环
   抛异常；``available`` 属性表示 UIA 是否可用。
@@ -43,6 +43,7 @@ __all__ = ["ClickWatcher"]
 
 # --- Win32 常量 -------------------------------------------------------------
 VK_LBUTTON = 0x01
+MODIFIER_KEYS = (0x10, 0x11, 0x12)  # Shift、Ctrl、Alt
 POLL_INTERVAL_MS = 16          # ~60Hz，任务要求 16-25ms
 CLICK_MAX_MOVE_PX = 6          # 按下到抬起的最大位移（欧氏距离），超过视为拖动
 CLICK_MAX_HOLD_SEC = 0.9       # 按住超过该时长不视为单击（长按）
@@ -253,6 +254,13 @@ class ClickWatcher(QObject):
                 self._press_pos = pos
                 self._press_time = time.perf_counter()
                 self._press_on_desktop = self._press_started_on_desktop(pos)
+            if self._press_on_desktop and self._press_pos is not None:
+                dx = pos[0] - self._press_pos[0]
+                dy = pos[1] - self._press_pos[1]
+                # 一旦拖出阈值或开始多选，即使拖回原处也不算一次单击。
+                if (dx * dx + dy * dy > CLICK_MAX_MOVE_PX ** 2
+                        or any(_user32.GetAsyncKeyState(k) & 0x8000 for k in MODIFIER_KEYS)):
+                    self._press_on_desktop = False
             return
 
         if not self._button_down:
@@ -292,7 +300,9 @@ class ClickWatcher(QObject):
     ) -> None:
         if press_pos is None:
             return
-        if not press_on_desktop:
+        if not press_on_desktop or any(
+            _user32.GetAsyncKeyState(k) & 0x8000 for k in MODIFIER_KEYS
+        ):
             return  # 起点在其他窗口（如最小化按钮），抬起后落在桌面也不算单击桌面
         if held_seconds > CLICK_MAX_HOLD_SEC:
             return  # 长按
@@ -330,7 +340,7 @@ class ClickWatcher(QObject):
         if elapsed_ms > 40.0:
             logger.debug("UIA 判定耗时 %.1fms（%s）", elapsed_ms, ctrl_type)
 
-        on_desktop = top_class == DESKTOP_TOP_CLASS or top_name == DESKTOP_TOP_NAME
+        on_desktop = top_class in DESKTOP_PRESS_ROOT_CLASSES or top_name == DESKTOP_TOP_NAME
         if not on_desktop:
             # 其他窗口（浏览器/资源管理器/面板/Qt 窗口……）不产生任何信号。
             # 例外：透明常驻覆盖层（如 NVIDIA Overlay 的 CEF-OSC-WIDGET）会拦在

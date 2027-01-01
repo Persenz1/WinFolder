@@ -2,7 +2,7 @@
 """The little management window (tray -> 管理分组)。深浅色主题跟随系统。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QFileInfo, QSize, Qt
+from PySide6.QtCore import QFileInfo, QSignalBlocker, QSize, Qt
 from PySide6.QtGui import QCloseEvent, QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox, QFileIconProvider, QHBoxLayout, QLabel, QListWidget,
@@ -155,9 +155,13 @@ class ManagerWindow(QWidget):
 
             self.list.setItemWidget(item, row)
 
-        self.chk_single.setChecked(self.controller.single_click_enabled())
-        self.chk_start.setChecked(self.controller.autostart_enabled())
+        self.sync_settings()
         self.lbl_status.setText(f"共 {len(groups)} 个分组")
+
+    def sync_settings(self) -> None:
+        with QSignalBlocker(self.chk_single), QSignalBlocker(self.chk_start):
+            self.chk_single.setChecked(self.controller.single_click_enabled())
+            self.chk_start.setChecked(self.controller.autostart_enabled())
 
     # ------------------------------------------------------------------
     def _rename(self, group) -> None:

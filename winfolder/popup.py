@@ -9,7 +9,7 @@
 * 面板出现在鼠标点击位置：``QCursor.pos()``（Qt 逻辑坐标）+ ``QGuiApplication.screenAt()``
   判定所在屏幕，靠近屏幕边缘时翻转并夹紧到 ``availableGeometry`` 内（8px 边距）。
 * 点击面板外 / ``Esc`` / 启动应用后自动关闭；任何方式隐藏时发出 ``closed`` 信号。
-* 右键菜单：打开 / 打开文件所在位置 / 从分组移出到桌面 / 删除快捷方式（回收站）；
+* 右键菜单：打开 / 定位程序或快捷方式 / 从分组移出到桌面 / 移入回收站；
   右键面板空白：打开文件夹 / 刷新图标（调用 ``winfolder.icons.apply_group_icon``）。
 * 全局单例 API：:func:`get_popup` / :func:`hide_popup`，供 ``app.py`` 调用。
 
@@ -32,10 +32,7 @@ import ctypes
 import logging
 import os
 import re
-import shutil
-import subprocess
 import sys
-import threading
 import time
 from ctypes import wintypes
 from typing import Optional, Sequence
@@ -49,7 +46,6 @@ from PySide6.QtCore import (
     QRect,
     QRectF,
     QSize,
-    QStandardPaths,
     Qt,
     QTimer,
     Signal,
@@ -219,7 +215,7 @@ def _natural_key(name: str) -> tuple:
     """自然排序 key（与 groups.util.natural_key 一致：'app 2' < 'app 10'）。"""
     text = (name or "").casefold()
     return tuple(
-        int(part) if part.isdigit() else part for part in re.split(r"(\d+)", text)
+        int(part) if part.isdecimal() else part for part in re.split(r"(\d+)", text)
     )
 
 
@@ -275,50 +271,9 @@ def _startfile(path: str) -> None:
     os.startfile(path)  # type: ignore[attr-defined]
 
 
-def _reveal_in_explorer(path: str) -> bool:
-    """在资源管理器中选中该文件。"""
-    try:
-        subprocess.Popen(["explorer", "/select," + os.path.normpath(path)])
-        return True
-    except OSError:
-        logger.warning("打开文件所在位置失败: %s", path, exc_info=True)
-        return False
-
-
-def _desktop_dir() -> str:
-    """桌面真实目录（兼容 OneDrive 重定向）。"""
-    try:
-        location = QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.DesktopLocation
-        )
-    except Exception:
-        location = ""
-    if location and os.path.isdir(location):
-        return location
-    return os.path.join(os.environ.get("USERPROFILE", ""), "Desktop")
-
-
-def _unique_dest(directory: str, filename: str) -> str:
-    """目标目录下的唯一路径：重名时自动加 " (2)"、"(3)" …"""
-    stem, ext = os.path.splitext(filename)
-    candidate = os.path.join(directory, filename)
-    index = 2
-    while os.path.exists(candidate):
-        candidate = os.path.join(directory, f"{stem} ({index}){ext}")
-        index += 1
-    return candidate
-
-
 def _move_to_desktop(path: str, dest_dir: Optional[str] = None) -> str:
-    """把文件移回桌面（或指定目录）；返回最终路径。"""
-    target_dir = dest_dir or _desktop_dir()
-    if os.path.normcase(os.path.dirname(os.path.abspath(path))) == os.path.normcase(
-        os.path.abspath(target_dir)
-    ):
-        raise OSError("文件已经在目标目录中")
-    destination = _unique_dest(target_dir, os.path.basename(path))
-    shutil.move(path, destination)
-    return destination
+    from winfolder import groups
+    return groups.move_to_desktop(path, dest_dir)
 
 
 def _recycle_path(path: str) -> bool:
@@ -349,40 +304,6 @@ def _make_menu(parent: QWidget) -> QMenu:
     menu = QMenu(parent)
     theme.apply_menu_style(menu)
     return menu
-
-
-def _load_icon_source(path: str, provider: QFileIconProvider):
-    """取图标来源。
-
-    返回 ``("image", QImage)`` / ``("icon", QIcon)`` / ``("none", None)``。
-    优先 ``winfolder.icons.extract_icon``（256px，由图标模块并行提供），
-    导入或提取失败时回退到 ``QFileIconProvider``，保证模块未就绪时也能工作。
-    """
-    try:
-        from winfolder.icons import extract_icon  # 延迟导入，便于并行开发
-    except Exception:
-        extract_icon = None
-
-    if extract_icon is not None:
-        try:
-            pil_image = extract_icon(path)
-        except Exception:
-            logger.warning("extract_icon 失败，回退 QFileIconProvider: %s", path,
-                           exc_info=True)
-            pil_image = None
-        if pil_image is not None:
-            qimage = _pil_to_qimage(pil_image)
-            if qimage is not None and not qimage.isNull():
-                return ("image", qimage)
-
-    try:
-        icon = provider.icon(QFileInfo(path))
-    except Exception:
-        logger.warning("QFileIconProvider 取图标失败: %s", path, exc_info=True)
-        icon = QIcon()
-    if not icon.isNull():
-        return ("icon", icon)
-    return ("none", None)
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +374,11 @@ class AppTile(QWidget):
             int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
             elided,
         )
+
+    def set_icon_source(self, source) -> None:
+        self._icon_source = source
+        self._pixmap = None
+        self.update()
 
     def _current_pixmap(self) -> Optional[QPixmap]:
         """按窗口当前 DPR 生成 / 缓存图标（多屏不同缩放下保持清晰）。"""
@@ -689,7 +615,8 @@ class FolderPopup(QWidget):
         self._apps: list[str] = []
         self._content: Optional[QWidget] = None
         self._icon_provider: Optional[QFileIconProvider] = None
-        self._icon_cache: dict[str, tuple[str, object]] = {}
+        self._worker = None
+        self._tiles_by_path: dict[str, AppTile] = {}
         self._last_launch: dict[str, float] = {}
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade_anim.setDuration(FADE_MS)
@@ -944,19 +871,34 @@ class FolderPopup(QWidget):
             self._icon_provider = QFileIconProvider()
         return self._icon_provider
 
-    def _icon_source_for(self, path: str):
-        cached = self._icon_cache.get(path)
-        if cached is not None:
-            return cached
-        source = _load_icon_source(path, self._provider())
-        self._icon_cache[path] = source
-        return source
+    def set_icon_worker(self, worker) -> None:
+        self._worker = worker
+        worker.tile_ready.connect(self._on_tile_ready)
+        worker.icon_ready.connect(self._on_group_icon_ready)
+        worker.refresh_failed.connect(self._on_refresh_failed)
+
+    def _on_group_icon_ready(self, folder: str) -> None:
+        if self.isVisible() and self._folder == folder:
+            self._worker.request_tiles(self._apps)
+
+    def _on_tile_ready(self, path: str, image) -> None:
+        tile = self._tiles_by_path.get(path)
+        if tile is None:
+            return
+        qimage = _pil_to_qimage(image) if image is not None else None
+        if qimage is not None:
+            tile.set_icon_source(("image", qimage))
+        else:
+            tile.set_icon_source(("icon", self._provider().icon(QFileInfo(path))))
+
+    def _on_refresh_failed(self, folder: str) -> None:
+        if self.isVisible() and self._folder == folder:
+            self._show_message("刷新图标失败", "无法更新分组图标，请检查文件夹是否可写。")
 
     def _reload(self) -> None:
         """重新扫描文件夹并重建面板内容。"""
         self._apps = _list_app_paths(self._folder)
-        # 图标引擎按文件修改时间缓存；面板按路径的缓存只保留到本次重建。
-        self._icon_cache.clear()
+        self._tiles_by_path.clear()
         if self._content is not None:
             self._content.setParent(None)
             self._content.deleteLater()
@@ -964,6 +906,13 @@ class FolderPopup(QWidget):
         self._content = self._build_content()
         self._layout.addWidget(self._content)
         self._layout.activate()
+        if self._worker is None:  # 单独使用面板时没有托盘控制器
+            from winfolder.app import IconWorker
+            self.set_icon_worker(IconWorker(self))
+            QApplication.instance().aboutToQuit.connect(self._worker.stop)
+            QApplication.instance().aboutToQuit.connect(self._worker.wait)
+            self._worker.start()
+        self._worker.request_tiles(self._apps)
         logger.debug("分组 %r 重新加载：%d 个应用", self._group_name, len(self._apps))
 
     def _build_content(self) -> QWidget:
@@ -1142,9 +1091,9 @@ class FolderPopup(QWidget):
         return box
 
     def _make_tile(self, path: str, parent: QWidget) -> AppTile:
-        tile = AppTile(
-            path, _display_name(path), self._icon_source_for(path), self._theme, parent
-        )
+        placeholder = self._provider().icon(QFileIconProvider.IconType.File)
+        tile = AppTile(path, _display_name(path), ("icon", placeholder), self._theme, parent)
+        self._tiles_by_path[path] = tile
         tile.activated.connect(self._launch)
         tile.context_menu_requested.connect(self._show_tile_menu)
         tile.drag_started.connect(self._on_tile_drag_started)
@@ -1361,37 +1310,10 @@ class FolderPopup(QWidget):
             return
         self._apps = reordered
         self._refresh_content(preserve_scroll=True)
-        self._refresh_group_icon_async()
+        self._worker.request_icon(self._folder, self._apps)
         logger.info(
             "拖动排序完成: %s", [os.path.basename(path) for path in reordered]
         )
-
-    def _refresh_group_icon_async(self) -> None:
-        """后台刷新桌面分组卡片图标（顺序变化 → icon_signature 变化 → 重刷）。"""
-        folder = self._folder
-        apps = list(self._apps)
-        if not folder or not apps:
-            return
-
-        def _worker() -> None:
-            try:
-                ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # STA，shell 图标需要
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                from winfolder.icons import apply_group_icon
-                apply_group_icon(folder, apps)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("后台刷新分组图标失败: %s", exc)
-            finally:
-                try:
-                    ctypes.windll.ole32.CoUninitialize()
-                except Exception:  # noqa: BLE001
-                    pass
-
-        threading.Thread(
-            target=_worker, name="wf-popup-order-icon", daemon=True
-        ).start()
 
     def _show_with_fade(self) -> None:
         # 打开面板本身不能立刻被失焦逻辑误关
@@ -1438,6 +1360,8 @@ class FolderPopup(QWidget):
     def hideEvent(self, event) -> None:
         self._auto_hide_timer.stop()
         self._fade_anim.stop()
+        if self._worker is not None:
+            self._worker.request_tiles([])
         if self._drag_active or self._drag_tile is not None:
             self._cancel_drag()
         super().hideEvent(event)
@@ -1495,13 +1419,15 @@ class FolderPopup(QWidget):
         if not self._folder:
             return None
         menu = _make_menu(self)
-        menu.wf_actions = (  # type: ignore[attr-defined]
+        shortcut = path.lower().endswith(".lnk") and os.path.isfile(path)
+        menu.wf_actions = (
             menu.addAction("打开"),
-            menu.addAction("打开文件所在位置"),
+            menu.addAction("打开程序所在位置") if shortcut else None,
+            menu.addAction("打开快捷方式所在位置" if shortcut else "打开文件所在位置"),
         )
         menu.addSeparator()
-        menu.wf_actions += (  # type: ignore[attr-defined]
-            menu.addAction("从分组移出到桌面"),
+        menu.wf_actions += (
+            menu.addAction("移出到桌面"),
             menu.addAction("移入回收站"),
         )
         return menu
@@ -1514,17 +1440,32 @@ class FolderPopup(QWidget):
             with self._auto_hide_guard():
                 chosen = menu.exec(global_pos)
                 self._restore_popup_activation()
-            action_open, action_reveal, action_move, action_delete = menu.wf_actions  # type: ignore[attr-defined]
+            if chosen is None:
+                return
+            action_open, action_program, action_reveal, action_move, action_delete = menu.wf_actions
             if chosen is action_open:
                 self._launch(path)
-            elif chosen is action_reveal:
-                _reveal_in_explorer(path)
+            elif chosen is action_program or chosen is action_reveal:
+                self._reveal_in_explorer(path, program=chosen is action_program)
             elif chosen is action_move:
                 self._move_tile_to_desktop(path)
             elif chosen is action_delete:
                 self._delete_tile(path)
         finally:
             menu.deleteLater()
+
+    def _reveal_in_explorer(self, path: str, *, program: bool) -> None:
+        from winfolder import icons, util
+        try:
+            if program:
+                path = icons.resolve_shortcut(path)["target"] or util.shell_shortcut_target(path)
+                if not path:
+                    raise OSError("此快捷方式没有可定位的本地目标。")
+            util.reveal_in_explorer(path)
+        except OSError as exc:
+            self._show_message("打开所在位置失败", str(exc))
+            return
+        self.hide()
 
     def _build_blank_menu(self) -> Optional[QMenu]:
         if not self._folder:
@@ -1553,10 +1494,6 @@ class FolderPopup(QWidget):
             menu.deleteLater()
 
     def _move_tile_to_desktop(self, path: str) -> None:
-        source_dir = os.path.dirname(os.path.abspath(path))
-        if os.path.normcase(source_dir) == os.path.normcase(os.path.abspath(_desktop_dir())):
-            self._show_message("无需移动", "该快捷方式已经在桌面上了。", kind="info")
-            return
         try:
             destination = _move_to_desktop(path)
         except OSError as exc:
@@ -1578,25 +1515,8 @@ class FolderPopup(QWidget):
         self._after_content_mutation()
 
     def _refresh_group_icon(self) -> None:
-        try:
-            from winfolder.icons import apply_group_icon  # 并行开发，可能暂不存在
-        except Exception:
-            self._show_message("刷新图标", "图标模块（winfolder.icons）当前不可用。", kind="info")
-            return
-        error: Optional[Exception] = None
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            self._refresh_content(preserve_scroll=True)
-            if not apply_group_icon(self._folder, list(self._apps)):
-                error = OSError("无法更新分组图标，请检查文件夹是否可写。")
-        except Exception as exc:  # 图标失败不应让面板崩溃
-            logger.warning("刷新分组图标失败: %s", self._folder, exc_info=True)
-            error = exc
-        finally:
-            QApplication.restoreOverrideCursor()
-        if error is not None:
-            self._show_message("刷新图标失败", str(error), kind="error")
-            return
+        self._refresh_content(preserve_scroll=True)
+        self._worker.request_icon(self._folder, self._apps, force=True)
 
     def _after_content_mutation(self) -> None:
         """移动 / 删除快捷方式后刷新面板内容（保留滚动位置）。"""

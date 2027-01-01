@@ -5,11 +5,13 @@ from __future__ import annotations
 import ctypes
 import logging
 import logging.handlers
+import os
 import sys
 import threading
 import time
+from collections import deque
 
-from PySide6.QtCore import QLockFile, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QLockFile, QObject, QSignalBlocker, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -35,74 +37,121 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 class IconWorker(QThread):
-    """Generates folder preview icons without blocking the UI thread."""
+    """串行写入桌面预览，优先加载当前面板的图标。"""
 
     icon_ready = Signal(str)
+    tile_ready = Signal(str, object)
+    refresh_failed = Signal(str)
+    duplicates_ready = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._items: list[tuple[str, list[str]]] = []
-        self._lock = threading.Lock()
-        self._event = threading.Event()
-        self._stopping = False
+        self._items: dict[str, tuple[groups.Group, list[str], bool]] = {}
+        self._tiles: deque[str] = deque()
+        self._shortcuts = None
+        self._condition = threading.Condition()
+        self._stopping = threading.Event()
 
-    def request_icon(self, folder: str, apps: list[str]) -> None:
-        with self._lock:
-            self._items = [item for item in self._items if item[0] != folder]
-            self._items.append((folder, list(apps)))
-        self._event.set()
+    def request_icon(self, folder: str, apps: list[str], force: bool = False) -> None:
+        marker = groups.read_marker(folder)
+        if marker is None:
+            if force:
+                self.refresh_failed.emit(folder)
+            return
+        with self._condition:
+            pending = self._items.get(folder)
+            if pending and pending[2]:
+                force = True
+            self._items[folder] = (groups.Group(folder, marker), list(apps), force)
+            self._condition.notify()
+
+    def request_tiles(self, apps: list[str]) -> None:
+        with self._condition:
+            self._tiles = deque(apps)
+            self._condition.notify()
+
+    def check_shortcuts(self, candidates: dict, grouped: dict) -> None:
+        with self._condition:
+            self._shortcuts = (candidates, grouped)
+            self._condition.notify()
+
+    def _find_duplicates(self, candidates: dict, grouped: dict) -> None:
+        matches = {}
+        for path in grouped:
+            if self._stopping.is_set():
+                return
+            key = groups.shortcut_key(path)
+            if key:
+                matches[key] = path
+        duplicates = []
+        for path, stamp in candidates.items():
+            if self._stopping.is_set():
+                return
+            key = groups.shortcut_key(path)
+            if key in matches:
+                duplicates.append((path, stamp, matches[key], key))
+        if duplicates:
+            self.duplicates_ready.emit(duplicates)
 
     def stop(self) -> None:
-        with self._lock:
-            self._stopping = True
-        self._event.set()
+        with self._condition:
+            self._stopping.set()
+            self._items.clear()
+            self._tiles.clear()
+            self._condition.notify()
 
-    def run(self) -> None:  # noqa: D401 - Qt thread entry point
-        try:
-            ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # STA
-        except Exception:  # noqa: BLE001
-            pass
+    def run(self) -> None:
+        ctypes.windll.ole32.CoInitializeEx(None, 0x2)
         try:
             while True:
-                with self._lock:
-                    stopping = self._stopping
-                    item = self._items.pop(0) if self._items else None
-                if item is None:
-                    if stopping:
-                        break
-                    self._event.wait(0.25)
-                    self._event.clear()
+                with self._condition:
+                    self._condition.wait_for(lambda: self._stopping.is_set() or
+                                             self._items or self._tiles or self._shortcuts)
+                    if self._stopping.is_set():
+                        return
+                    tile = self._tiles.popleft() if self._tiles else None
+                    shortcuts = None
+                    if tile is None and self._items:
+                        group, apps, force = self._items.pop(next(iter(self._items)))
+                    elif tile is None:
+                        shortcuts, self._shortcuts = self._shortcuts, None
+                if tile is not None:
+                    self.tile_ready.emit(tile, icons.extract_icon(tile))
                     continue
-                folder, apps = item
+                if shortcuts:
+                    self._find_duplicates(*shortcuts)
+                    continue
+                if not group.exists():
+                    continue
                 try:
-                    icons.apply_group_icon(folder, apps)
-                    # Pre-warm the icon cache so the popup opens without a
-                    # noticeable delay the first time (popup needs all app
-                    # icons, not just the four previewed on the folder card).
-                    for app_path in apps:
-                        try:
-                            icons.extract_icon(app_path)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    self.icon_ready.emit(folder)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("后台刷新图标失败 %s: %s", folder, exc)
+                    if force:
+                        icons.invalidate_icons(apps)
+                    elif not icons.needs_icon_refresh(group.path, apps):
+                        continue
+                    if icons.apply_group_icon(group.path, apps, stop=self._stopping):
+                        self.icon_ready.emit(group.path)
+                    elif force and not self._stopping.is_set():
+                        self.refresh_failed.emit(group.path)
+                except Exception as exc:
+                    log.warning("后台刷新图标失败 %s: %s", group.path, exc)
+                    if force:
+                        self.refresh_failed.emit(group.path)
         finally:
-            try:
-                ctypes.windll.ole32.CoUninitialize()
-            except Exception:  # noqa: BLE001
-                pass
+            ctypes.windll.ole32.CoUninitialize()
 
 
 # ---------------------------------------------------------------------------
 # Controller
 # ---------------------------------------------------------------------------
 
-class WinFolderApp:
+class WinFolderApp(QObject):
     def __init__(self, qapp: QApplication):
+        super().__init__()
         self.qapp = qapp
         self.settings = config.load()
         self._groups: list[groups.Group] = []
+        self._group_links: list[str] = []
+        self._shortcut_snapshot = None
         self._manager: ManagerWindow | None = None
         self._icon_ready_timer: QTimer | None = None
         self._popup_group_name: str | None = None
@@ -120,7 +169,9 @@ class WinFolderApp:
         self.watcher.set_exclude_rects_provider(self._exclude_rects)
 
         self.worker = IconWorker()
+        self.popup.set_icon_worker(self.worker)
         self.worker.icon_ready.connect(self._on_icon_ready)
+        self.worker.duplicates_ready.connect(self._on_duplicates)
         self.worker.start()
 
         self._build_tray()
@@ -135,6 +186,7 @@ class WinFolderApp:
         self._timer.timeout.connect(self._tick)
         self._timer.start()
         self.watcher.start()
+        self.qapp.aboutToQuit.connect(self._shutdown)
 
         QTimer.singleShot(350, self._maybe_show_welcome)
 
@@ -219,13 +271,16 @@ class WinFolderApp:
             log.warning("扫描分组失败: %s", exc)
             return
         changed = len(found) != len(self._groups) or any(
-            a.path != b.path for a, b in zip(found, self._groups))
+            a.path != b.path or a.group_id != b.group_id for a, b in zip(found, self._groups))
         self._groups = found
         self._update_tooltip()
+        self._group_links = []
         for group in found:
             try:
-                if group.needs_icon_refresh():
-                    self.worker.request_icon(group.path, group.apps)
+                apps = group.apps
+                self._group_links.extend(p for p in apps if p.lower().endswith(".lnk"))
+                if icons.needs_icon_refresh(group.path, apps):
+                    self.worker.request_icon(group.path, apps)
             except Exception as exc:  # noqa: BLE001
                 log.debug("检查图标失败 %s: %s", group.path, exc)
         if changed and not initial and self._manager is not None and self._manager.isVisible():
@@ -237,6 +292,53 @@ class WinFolderApp:
 
     def _tick(self) -> None:
         self._scan()
+        if not self.qapp.activeModalWidget() and not self.qapp.activePopupWidget():
+            self._check_duplicate_shortcuts()
+
+    def _check_duplicate_shortcuts(self) -> None:
+        desktop = {
+            path: groups.shortcut_stamp(path)
+            for base in util.desktop_dirs() for path in groups.app_entries(base)
+            if path.lower().endswith(".lnk") and os.path.isfile(path)
+        }
+        grouped = {path: groups.shortcut_stamp(path) for path in self._group_links}
+        if self._shortcut_snapshot == (desktop, grouped):
+            return
+        self._shortcut_snapshot = (desktop, grouped)
+        kept = self.settings.get("kept_shortcuts", {})
+        candidates = {p: stamp for p, stamp in desktop.items() if stamp and kept.get(p) != stamp}
+        if candidates and grouped:
+            self.worker.check_shortcuts(candidates, grouped)
+
+    def _on_duplicates(self, duplicates: list) -> None:
+        if self.qapp.activeModalWidget() or self.qapp.activePopupWidget():
+            self._shortcut_snapshot = None
+            return
+        kept = self.settings.get("kept_shortcuts", {})
+        for path, stamp, original, key in duplicates:
+            folder = os.path.dirname(original)
+            if (kept.get(path) == stamp or groups.shortcut_stamp(path) != stamp
+                    or not os.path.isfile(original)):
+                continue
+            dialog = dialogs.MessageDialog(
+                self._dialog_parent(), title="发现重复快捷方式",
+                text=f"「{os.path.basename(path)[:-4]}」已收纳在「{os.path.basename(folder)}」分组中。\n\n"
+                     f"要把桌面上的这份快捷方式移入回收站吗？\n{path}",
+                kind="warning", ok_text="移入回收站", cancel_text="保留", danger=True,
+            )
+            dialog.cancel_button.setDefault(True)
+            recycle = dialog.exec() == dialog.DialogCode.Accepted
+            dialog.deleteLater()
+            if groups.shortcut_stamp(path) != stamp:
+                continue
+            if not recycle:
+                kept = {p: s for p, s in kept.items() if groups.shortcut_stamp(p) == s}
+                kept[path] = stamp
+                self.settings["kept_shortcuts"] = kept
+                config.save(self.settings)
+            elif (groups.is_group_folder(folder) and groups.shortcut_key(original) == key
+                  and groups.shortcut_key(path) == key and not util.recycle_path(path)):
+                dialogs.show_message(self._dialog_parent(), "移入回收站失败", path, kind="error")
 
     # ------------------------------------------------------------------
     # Click handling
@@ -292,6 +394,8 @@ class WinFolderApp:
     # Icon ready
     # ------------------------------------------------------------------
     def _on_icon_ready(self, folder: str) -> None:
+        # 延迟通知只要求 Explorer 重读当前图标，不再回写旧的 desktop.ini。
+        QTimer.singleShot(350, lambda: util.notify_item(folder))
         if self._manager is not None and self._manager.isVisible():
             self._schedule_manager_refresh()
 
@@ -429,7 +533,7 @@ class WinFolderApp:
     def refresh_all_icons(self) -> None:
         self._scan()
         for group in self._groups:
-            self.worker.request_icon(group.path, group.apps)
+            self.worker.request_icon(group.path, group.apps, force=True)
         self._notify("WinFolder", "正在刷新分组图标…")
 
     # ------------------------------------------------------------------
@@ -441,8 +545,10 @@ class WinFolderApp:
     def set_single_click(self, enabled: bool) -> None:
         self.settings["single_click_enabled"] = bool(enabled)
         config.save(self.settings)
-        if self.act_single.isChecked() != bool(enabled):
+        with QSignalBlocker(self.act_single):
             self.act_single.setChecked(bool(enabled))
+        if self._manager is not None:
+            self._manager.sync_settings()
         if not enabled:
             try:
                 self.popup.hide()
@@ -454,12 +560,15 @@ class WinFolderApp:
 
     def set_autostart(self, enabled: bool) -> None:
         ok = autostart.enable() if enabled else autostart.disable()
+        if not ok:
+            enabled = autostart.is_enabled()
+            self._notify("WinFolder", "设置开机自启失败，请查看日志。")
         self.settings["autostart"] = bool(enabled)
         config.save(self.settings)
-        if not ok:
-            self._notify("WinFolder", "设置开机自启失败，请查看日志。")
-        if self.act_auto.isChecked() != bool(enabled):
+        with QSignalBlocker(self.act_auto):
             self.act_auto.setChecked(bool(enabled))
+        if self._manager is not None:
+            self._manager.sync_settings()
 
     def open_data_dir(self) -> None:
         try:
@@ -524,25 +633,16 @@ class WinFolderApp:
         self.show_manager()
 
     def quit(self) -> None:
-        log.info("WinFolder 退出")
-        try:
-            self._theme_watcher.stop()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.watcher.stop()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.worker.stop()
-            self.worker.wait(2000)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self.tray.hide()
-        except Exception:  # noqa: BLE001
-            pass
         self.qapp.quit()
+
+    def _shutdown(self) -> None:
+        log.info("WinFolder 退出")
+        self._timer.stop()
+        self._theme_watcher.stop()
+        self.watcher.stop()
+        self.worker.stop()
+        self.tray.hide()
+        self.worker.wait()
 
 
 # ---------------------------------------------------------------------------
@@ -590,7 +690,6 @@ def main() -> int:
 
     controller = WinFolderApp(app)
     app.winfolder = controller  # type: ignore[attr-defined]
-    app.aboutToQuit.connect(lambda: None)
     log.info("WinFolder %s 启动", __version__)
     try:
         return app.exec()

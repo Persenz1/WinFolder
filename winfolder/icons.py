@@ -942,8 +942,8 @@ def _parse_icon_location(value: str):
     return os.path.expandvars(value.strip().strip('"')), None
 
 
-def _resolve_shortcut(path: str):
-    """用 WScript.Shell 解析快捷方式，返回 target / icon_path / icon_index。"""
+def resolve_shortcut(path: str):
+    """读取快捷方式目标、启动参数、工作目录和图标。"""
     result = {"target": "", "icon_path": "", "icon_index": None}
     if not _ensure_comtypes_available():
         return result
@@ -969,6 +969,8 @@ def _resolve_shortcut(path: str):
         icon_path, icon_index = _parse_icon_location(icon_location)
         result["icon_path"] = icon_path or ""
         result["icon_index"] = icon_index
+        result["arguments"] = shortcut.Arguments or ""
+        result["working_dir"] = os.path.expandvars(shortcut.WorkingDirectory or "")
     except Exception:
         logger.debug("WScript.Shell 解析快捷方式失败: %s", path, exc_info=True)
     finally:
@@ -1140,7 +1142,7 @@ def _extract_icon_via_shortcut(path: str):
             icon_file = _read_url_icon(path)
             if icon_file:
                 candidates.append(icon_file)
-        info = _resolve_shortcut(path)
+        info = resolve_shortcut(path)
         for candidate in (info.get("icon_path"), info.get("target")):
             if candidate and candidate not in candidates:
                 candidates.append(candidate)
@@ -1317,6 +1319,19 @@ def _save_cached_icon(cache_file: str, img: Image.Image) -> None:
 # ---------------------------------------------------------------------------
 # 公开 API：图标提取
 # ---------------------------------------------------------------------------
+
+
+def invalidate_icons(paths: Sequence[str]) -> None:
+    """手动刷新时让快捷方式重新取图，即使 .lnk 本身没有变化。"""
+    directory = _icon_cache_dir()
+    for path in paths:
+        try:
+            key = _cache_key(path, CARD_SIZE)
+            with _MEM_CACHE_LOCK:
+                _MEM_CACHE.pop(key, None)
+            os.remove(os.path.join(directory, key + ".png"))
+        except FileNotFoundError:
+            pass
 
 
 def extract_icon(path: str):
@@ -1769,7 +1784,6 @@ def _write_signature(group_dir: str, signature: str) -> bool:
     path = os.path.join(group_dir, ".wf", "icon.sig")
     tmp = path + ".tmp"
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
         _clear_readonly(path)
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
             fh.write(signature + "\n")
@@ -1825,76 +1839,6 @@ def _apply_folder_custom_settings(group_dir: str, ico_path: str) -> bool:
         return False
 
 
-#: 批量/连续 apply 时避免重复排队延迟刷新的最短间隔（秒）
-_DELAYED_REFRESH_DELAY = 0.35
-
-#: 是否启用"延迟二次刷新"（实测可把桌面图标刷新延迟从 ~2.3s 降到 ~0.5s）
-_DELAYED_REFRESH_ENABLED = True
-
-_DELAYED_REFRESH_LOCK = threading.Lock()
-_DELAYED_REFRESH_PENDING: set[str] = set()
-
-
-def _schedule_delayed_refresh(group_dir: str, ico_path: str) -> None:
-    """后台延迟 ~0.35s 再调用一次 shell API + 通知。
-
-    实测（_research/icons_refresh_experiment2.json）：只靠第一次
-    SHGetSetFolderCustomSettings，Explorer 桌面要约 2.3-2.6s 才把文件夹图标换成卡片；
-    在 0.35s 后补一次强制写设置 + 通知，可把首次可见刷新降到 ~0.5s。
-    使用 daemon 线程，任何异常只记日志，不影响调用方。
-    """
-    if not _DELAYED_REFRESH_ENABLED:
-        return
-    try:
-        key = os.path.normcase(os.path.abspath(group_dir))
-        with _DELAYED_REFRESH_LOCK:
-            if key in _DELAYED_REFRESH_PENDING:
-                return
-            _DELAYED_REFRESH_PENDING.add(key)
-    except Exception:
-        logger.debug("延迟刷新排队失败", exc_info=True)
-        return
-
-    def _worker():
-        try:
-            time.sleep(_DELAYED_REFRESH_DELAY)
-            _apply_folder_custom_settings(group_dir, ico_path)
-            # shell 可能重写过 desktop.ini，确保内容仍指向我们的 ico，并恢复属性
-            try:
-                current = _read_icon_resource(group_dir)
-                if (not current
-                        or os.path.normcase(os.path.abspath(current)) != os.path.normcase(ico_path)):
-                    _clear_readonly(group_dir)
-                    _write_desktop_ini(group_dir, ico_path)
-                    _set_readonly(group_dir)
-            except Exception:
-                logger.debug("延迟刷新后修正 desktop.ini 失败", exc_info=True)
-            try:
-                _set_attrs(os.path.join(group_dir, "desktop.ini"),
-                           _FILE_ATTRIBUTE_HIDDEN | _FILE_ATTRIBUTE_SYSTEM)
-            except Exception:
-                pass
-            _set_readonly(group_dir)
-            _sh_change_notify(_SHCNE_UPDATEITEM, group_dir)
-            _sh_change_notify(_SHCNE_UPDATEDIR, group_dir)
-            parent = os.path.dirname(os.path.normpath(group_dir))
-            if parent and parent != group_dir:
-                _sh_change_notify(_SHCNE_UPDATEDIR, parent)
-        except Exception:
-            logger.debug("延迟刷新失败: %s", group_dir, exc_info=True)
-        finally:
-            with _DELAYED_REFRESH_LOCK:
-                _DELAYED_REFRESH_PENDING.discard(key)
-
-    try:
-        thread = threading.Thread(target=_worker, name="wf-icon-refresh", daemon=True)
-        thread.start()
-    except Exception:
-        logger.debug("启动延迟刷新线程失败", exc_info=True)
-        with _DELAYED_REFRESH_LOCK:
-            _DELAYED_REFRESH_PENDING.discard(key)
-
-
 def _notify_group_icon_changed(group_dir: str, ico_path: str) -> None:
     """通知 shell：ico 变了、分组目录变了、父目录（桌面）变了；再尝试强制写设置。"""
     parent = os.path.dirname(os.path.normpath(group_dir))
@@ -1923,9 +1867,10 @@ def ensure_icon_dir(group_dir: str) -> str:
     group_dir = os.path.abspath(os.fspath(group_dir))
     icons_dir = os.path.join(group_dir, ".wf", "icons")
     try:
-        os.makedirs(icons_dir, exist_ok=True)
-    except OSError:
-        logger.exception("创建 .wf/icons 失败: %s", icons_dir)
+        # 只创建最后一级，分组改名或删除后不能重建旧路径。
+        os.mkdir(icons_dir)
+    except FileExistsError:
+        pass
     try:
         wf_dir = os.path.join(group_dir, ".wf")
         attrs = _get_attrs(wf_dir)
@@ -1974,7 +1919,8 @@ def _cleanup_old_icos(icons_dir: str, keep_name: str) -> None:
         logger.debug("枚举 icons 目录失败: %s", icons_dir, exc_info=True)
 
 
-def apply_group_icon(group_dir: str, app_paths: Sequence[str]) -> bool:
+def apply_group_icon(group_dir: str, app_paths: Sequence[str], *,
+                     stop: threading.Event | None = None) -> bool:
     """生成/更新分组文件夹图标（卡片 .ico + desktop.ini + shell 刷新）。
 
     内部用 extract_icon 取前 4 个图标（调用方已排序），生成多尺寸 ico，
@@ -1997,15 +1943,18 @@ def apply_group_icon(group_dir: str, app_paths: Sequence[str]) -> bool:
             logger.debug("apply_group_icon: 过滤 app_paths 失败", exc_info=True)
 
         signature = icon_signature(paths)
-        icons_dir = ensure_icon_dir(group_dir)
-
         images = []
         for path in paths[:4]:
+            if stop is not None and stop.is_set():
+                return False
             img = extract_icon(path)
             if img is not None:
                 images.append(img)
+        if stop is not None and stop.is_set():
+            return False
         card = compose_group_card(images) if images else render_empty_card()
 
+        icons_dir = ensure_icon_dir(group_dir)
         ico_name = "folder_%s.ico" % (signature[:10] or "icon")
         ico_path = os.path.join(icons_dir, ico_name)
         if not _save_ico(card, ico_path):
@@ -2038,9 +1987,6 @@ def apply_group_icon(group_dir: str, app_paths: Sequence[str]) -> bool:
         if not _write_signature(group_dir, signature):
             return False
         _cleanup_old_icos(icons_dir, ico_name)
-        # 实测 Explorer 首次按 desktop.ini 刷新图标有明显延迟（~2.3s）；
-        # 后台 0.35s 后补一次强制写设置 + 通知，可把桌面可见刷新降到 ~0.5s。
-        _schedule_delayed_refresh(group_dir, ico_path)
         return True
     except Exception:
         logger.exception("apply_group_icon 异常: %r", group_dir)
@@ -2078,7 +2024,9 @@ def needs_icon_refresh(group_dir: str, app_paths: Sequence[str]) -> bool:
         if not signature or read_signature(group_dir) != signature:
             return True
         ico_path = _read_icon_resource(group_dir)
-        if not ico_path or not os.path.isfile(ico_path):
+        expected = os.path.join(icons_dir, f"folder_{signature[:10]}.ico")
+        if (not ico_path or os.path.normcase(ico_path) != os.path.normcase(expected)
+                or not os.path.isfile(expected)):
             return True
         return False
     except Exception:

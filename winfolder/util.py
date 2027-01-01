@@ -273,15 +273,46 @@ def recycle_path(path: str) -> bool:
         return False
 
 
+def shell_shortcut_target(path: str) -> str:
+    """解析使用已知文件夹 ID 或 AppsFolder 应用 ID 的快捷方式。"""
+    import comtypes.client
+    import xml.etree.ElementTree as ET
+
+    try:
+        shell = comtypes.client.CreateObject("Shell.Application", dynamic=True)
+        link = shell.NameSpace(os.path.dirname(path)).ParseName(os.path.basename(path))
+        target = link.ExtendedProperty("System.Link.TargetParsingPath")
+        if not target or os.path.isabs(target):
+            return target or ""
+        if target.startswith("{"):
+            guid, _, relative = target.partition("\\")
+            folder = _known_folder(guid)
+            return os.path.join(folder, relative) if folder else ""
+
+        app = shell.NameSpace("shell:AppsFolder").ParseName(target)
+        if app is None:
+            return ""
+        executable = app.ExtendedProperty("System.Link.TargetParsingPath")
+        if executable and os.path.isabs(executable):
+            return executable
+        package = app.ExtendedProperty("System.AppUserModel.PackageInstallPath")
+        if package and "!" in target:
+            manifest = ET.parse(os.path.join(package, "AppxManifest.xml"))
+            app_id = target.split("!", 1)[1]
+            for entry in manifest.findall("./{*}Applications/{*}Application"):
+                if entry.get("Id") == app_id and entry.get("Executable"):
+                    return os.path.normpath(os.path.join(package, entry.get("Executable")))
+    except (OSError, ValueError, AttributeError, comtypes.COMError, ET.ParseError):
+        log.debug("无法解析 Windows 快捷方式 %s", path, exc_info=True)
+    return ""
+
+
 def reveal_in_explorer(path: str) -> None:
     path = os.path.abspath(path)
-    if os.path.isdir(path):
-        subprocess.Popen(["explorer", path])
-        return
-    try:
-        subprocess.Popen(["explorer", "/select,", path])
-    except Exception:  # noqa: BLE001
-        subprocess.Popen(["explorer", os.path.dirname(path)])
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"找不到文件或文件夹：\n{path}")
+    # /select, 和路径必须分开传递，含空格的路径才会被单独加引号。
+    subprocess.Popen(["explorer.exe", "/select,", path])
 
 
 def open_in_explorer(path: str) -> None:
@@ -368,5 +399,5 @@ def natural_key(name: str) -> tuple:
     """Case-insensitive natural sort key: 'app 2' < 'app 10'."""
     import re
     text = (name or "").casefold()
-    return tuple(int(part) if part.isdigit() else part
+    return tuple(int(part) if part.isdecimal() else part
                  for part in re.split(r"(\d+)", text))

@@ -8,6 +8,7 @@ Android-style preview icon for it and opens a popup panel on single click.
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -57,7 +58,8 @@ class Group:
         return len(self.apps)
 
     def exists(self) -> bool:
-        return os.path.isdir(self.path) and read_marker(self.path) is not None
+        marker = read_marker(self.path)
+        return marker is not None and marker["id"] == self.group_id
 
     def refresh_icon(self) -> bool:
         try:
@@ -87,7 +89,10 @@ def read_marker(folder: str) -> dict | None:
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict):
+        if (isinstance(data, dict) and data.get("app") == APP_ID
+                and data.get("version") == MARKER_VERSION
+                and isinstance(data.get("id"), str)
+                and uuid.UUID(data["id"]).hex == data["id"]):
             return data
     except (OSError, ValueError):
         return None
@@ -96,7 +101,8 @@ def read_marker(folder: str) -> dict | None:
 
 def _write_marker(folder: str, marker: dict) -> None:
     directory = os.path.join(folder, MARKER_DIR)
-    os.makedirs(directory, exist_ok=True)
+    if not os.path.isdir(directory):
+        os.mkdir(directory)
     path = os.path.join(directory, MARKER_FILE)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(marker, f, ensure_ascii=False, indent=2)
@@ -146,6 +152,25 @@ def group_by_name(name: str) -> Group | None:
     return None
 
 
+def shortcut_key(path: str) -> tuple[str, str, str] | None:
+    """只有目标、参数、工作目录都一致才算同一个启动方式。"""
+    info = icons.resolve_shortcut(path)
+    target = info["target"] or util.shell_shortcut_target(path)
+    if not target or "working_dir" not in info or not os.path.exists(target):
+        return None
+    work = info["working_dir"]
+    return (os.path.normcase(target), info["arguments"],
+            os.path.normcase(os.path.normpath(work)) if work else "")
+
+
+def shortcut_stamp(path: str) -> list[int] | None:
+    try:
+        stat = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return [stat.st_ino, stat.st_mtime_ns, stat.st_size]
+
+
 # ---------------------------------------------------------------------------
 # Folder contents
 # ---------------------------------------------------------------------------
@@ -186,7 +211,8 @@ def save_app_order(folder: str, app_paths: "list[str] | tuple[str, ...]") -> Non
         if name and name not in names:
             names.append(name)
     directory = os.path.join(folder, MARKER_DIR)
-    os.makedirs(directory, exist_ok=True)
+    if not is_group_folder(folder):
+        raise FileNotFoundError(f"分组不存在或标记已失效：{folder}")
     payload = {"app": APP_ID, "version": ORDER_VERSION, "order": names}
     target = order_path(folder)
     temp = target + ".tmp"
@@ -280,6 +306,8 @@ def create_group(name: str) -> Group:
 
 
 def rename_group(group: Group, new_name: str) -> Group:
+    if not group.exists():
+        raise FileNotFoundError(f"分组不存在或标记已失效：{group.path}")
     display_name = util.sanitize_name(new_name)
     if display_name == group.name:
         return group
@@ -306,14 +334,22 @@ def delete_group(group: Group, restore_apps: bool = True) -> list[str]:
         for path in paths:
             # 搬移失败直接交给调用方报错，保留分组及尚未搬走的文件。
             restored.append(move_to_desktop(path))
+        if not group.exists() or any(
+            name.lower() not in (MARKER_DIR, DESKTOP_INI) for name in os.listdir(group.path)
+        ):
+            raise OSError("分组内容已变化，请检查剩余文件后再删除。")
         ini = os.path.join(group.path, DESKTOP_INI)
         if os.path.exists(ini):
             util.clear_attributes(ini)
             os.remove(ini)
         util.force_rmtree(os.path.join(group.path, MARKER_DIR))
         util.clear_attributes(group.path)
-        # 若搬移期间又有文件进入，rmdir 会失败，不会误删新文件。
-        os.rmdir(group.path)
+        try:
+            os.rmdir(group.path)
+        except OSError:
+            if os.path.isdir(group.path) and not is_group_folder(group.path):
+                _write_marker(group.path, group.marker)
+            raise
     else:
         util.force_rmtree(group.path)
     parent = os.path.dirname(group.path)
@@ -322,11 +358,21 @@ def delete_group(group: Group, restore_apps: bool = True) -> list[str]:
     return restored
 
 
-def move_to_desktop(app_path: str) -> str:
+def move_to_desktop(app_path: str, dest_dir: str | None = None) -> str:
     """Move one shortcut/file out of a group back onto the desktop."""
-    desktop = util.user_desktop()
+    desktop = dest_dir or util.user_desktop()
+    if os.path.normcase(os.path.dirname(os.path.abspath(app_path))) == os.path.normcase(
+        os.path.abspath(desktop)
+    ):
+        raise OSError("文件已经在桌面上了")
     target = util.unique_path(desktop, os.path.basename(app_path))
-    shutil.move(app_path, target)
+    try:
+        os.rename(app_path, target)
+    except OSError as exc:
+        # shutil.move 在文件被占用时也会尝试复制，只有跨卷时才需要它。
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.move(app_path, target)
     util.notify_dir(desktop)
     util.notify_dir(os.path.dirname(app_path))
     return target
